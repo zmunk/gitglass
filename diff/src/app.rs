@@ -6,8 +6,17 @@ use crate::{
 use crossterm::event::KeyCode;
 use ratatui::{
     prelude::*,
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Paragraph, Wrap},
 };
+
+const FILENAME_BG: Color = Color::Rgb(176, 176, 176);
+
+// (Background, text) pairs for Working, Staged, and Preview.
+const TAB_COLORS: [(Color, Color); 3] = [
+    (Color::Rgb(122, 162, 247), Color::Rgb(24, 40, 74)),
+    (Color::Rgb(158, 206, 106), Color::Rgb(32, 49, 21)),
+    (Color::Rgb(247, 118, 142), Color::Rgb(69, 25, 35)),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -73,6 +82,14 @@ pub struct App {
 }
 impl App {
     pub fn new(snapshot: Snapshot) -> Self {
+        Self::with_staged_if_clean(snapshot, false)
+    }
+    pub(crate) fn with_staged_if_clean(snapshot: Snapshot, enabled: bool) -> Self {
+        let tab = if enabled && snapshot.work == snapshot.index && snapshot.index != snapshot.head {
+            1
+        } else {
+            0
+        };
         let diffs = [
             Diff::between(&snapshot.index, &snapshot.work),
             Diff::between(&snapshot.head, &snapshot.index),
@@ -86,7 +103,7 @@ impl App {
             snapshot,
             diffs,
             nav,
-            tab: 0,
+            tab,
             preview_scroll: 0,
             preview_top_padding: 0,
             horizontal: 0,
@@ -346,12 +363,20 @@ impl App {
     }
     pub fn draw(&mut self, frame: &mut Frame, name: &str) {
         let area = frame.area();
+        let [bar, area] =
+            Layout::horizontal([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        let (color, text_color) = TAB_COLORS[self.tab];
+        frame.render_widget(Block::default().style(Style::default().bg(color)), bar);
         let status_len = if self.confirmation.is_some() {
             150
         } else {
             self.message.chars().count()
         };
-        let status_rows = status_len.div_ceil(area.width.max(1) as usize).clamp(1, 6) as u16;
+        let footer_padding = area.width.min(1);
+        let footer_width = area.width - footer_padding;
+        let status_rows = status_len
+            .div_ceil(footer_width.max(1) as usize)
+            .clamp(1, 6) as u16;
         let regions = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -366,8 +391,8 @@ impl App {
             }
             let style = if i == self.tab {
                 Style::default()
-                    .fg(Color::Rgb(122, 162, 247))
-                    .bg(Color::Rgb(40, 53, 79))
+                    .fg(text_color)
+                    .bg(color)
                     .add_modifier(Modifier::BOLD)
             } else if self.selecting() {
                 Style::default().fg(Color::DarkGray)
@@ -381,17 +406,20 @@ impl App {
             Layout::horizontal([Constraint::Min(0), Constraint::Length(tabs.width() as u16)])
                 .areas(regions[0]);
         frame.render_widget(Paragraph::new(tabs).alignment(Alignment::Right), tabs_area);
-        let header = if self.tab == 2 {
-            format!("{name} — read only")
-        } else if self.selecting() {
-            format!("{name} — multi-line")
+        let suffix = if self.selecting() {
+            " — multi-line"
         } else {
-            name.to_owned()
+            ""
         };
-        frame.render_widget(
-            Paragraph::new(header).style(Style::default().fg(Color::Cyan)),
-            filename_area,
-        );
+        let header = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("  {name}  "),
+                Style::default().fg(Color::Black).bg(FILENAME_BG),
+            ),
+            Span::styled(suffix, Style::default().fg(Color::Cyan)),
+        ]);
+        frame.render_widget(Paragraph::new(header), filename_area);
         let body = regions[1];
         self.viewport_height = body.height as usize;
         if self.tab == 2 {
@@ -547,7 +575,11 @@ impl App {
             ));
         }
         let status = lines.split_off(2);
-        let footer = regions[2];
+        let footer = Rect {
+            x: regions[2].x + footer_padding,
+            width: footer_width,
+            ..regions[2]
+        };
         frame.render_widget(
             Paragraph::new(lines),
             Rect::new(footer.x, footer.y, footer.width, footer.height.min(2)),
@@ -630,6 +662,28 @@ mod tests {
     }
     fn key(a: &mut App, c: char) {
         a.key(KeyCode::Char(c));
+    }
+    #[test]
+    fn start_on_staged_only_when_enabled_and_the_file_has_only_staged_changes() {
+        for enabled in [false, true] {
+            for staged in [false, true] {
+                for unstaged in [false, true] {
+                    let mut snapshot = app().snapshot;
+                    snapshot.index = if staged {
+                        "staged\n".into()
+                    } else {
+                        snapshot.head.clone()
+                    };
+                    snapshot.work = if unstaged {
+                        "unstaged\n".into()
+                    } else {
+                        snapshot.index.clone()
+                    };
+                    let a = App::with_staged_if_clean(snapshot, enabled);
+                    assert_eq!(a.tab, if enabled && staged && !unstaged { 1 } else { 0 });
+                }
+            }
+        }
     }
     #[test]
     fn selection_is_bounded_and_blocks_switching() {
@@ -813,6 +867,46 @@ mod tests {
         }
     }
     #[test]
+    fn left_bar_spans_the_screen_and_follows_the_active_tab() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        a.message = "Status".into();
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        for (initial, (color, text_color)) in ["W", "S", "P", "W"]
+            .into_iter()
+            .zip(TAB_COLORS.into_iter().cycle())
+        {
+            terminal.draw(|f| a.draw(f, "test")).unwrap();
+            let buffer = terminal.backend().buffer();
+            for y in 0..25 {
+                assert_eq!(buffer[(0, y)].bg, color);
+                assert_ne!(buffer[(1, y)].bg, color);
+            }
+            assert_eq!(buffer[(1, 0)].symbol(), " ");
+            for (x, symbol) in (2..10).zip([" ", " ", "t", "e", "s", "t", " ", " "]) {
+                let cell = &buffer[(x, 0)];
+                assert_eq!(cell.symbol(), symbol);
+                assert_eq!(cell.fg, Color::Black);
+                assert_eq!(cell.bg, FILENAME_BG);
+            }
+            assert_ne!(buffer[(1, 0)].bg, FILENAME_BG);
+            assert_ne!(buffer[(10, 0)].bg, FILENAME_BG);
+            assert_eq!(buffer[(11, 0)].symbol(), " ");
+            for tab_initial in ["W", "S", "P"] {
+                let x = (1..100)
+                    .find(|&x| buffer[(x, 0)].symbol() == tab_initial)
+                    .unwrap();
+                assert_eq!(buffer[(x, 0)].bg == color, tab_initial == initial);
+                assert_eq!(buffer[(x, 0)].fg == text_color, tab_initial == initial);
+            }
+            for y in 22..25 {
+                assert_eq!(buffer[(1, y)].symbol(), " ");
+                assert_ne!(buffer[(2, y)].symbol(), " ");
+            }
+            key(&mut a, ']');
+        }
+    }
+    #[test]
     fn scrolling_leaves_cursor_and_selection_unchanged_and_escape_centers() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = app();
@@ -989,7 +1083,7 @@ mod tests {
             for (i, row) in a.diffs[tab].rows.iter().enumerate() {
                 if row.kind == Kind::Remove {
                     let y = (i + a.nav[tab].top_padding) as u16 + 2;
-                    assert_eq!(buffer[(0, y)].fg, a.theme.removed_color);
+                    assert_eq!(buffer[(1, y)].fg, a.theme.removed_color);
                     removed += 1;
                 }
             }
@@ -1020,7 +1114,7 @@ mod tests {
                     let after = &configured[(x, y)];
                     assert_eq!(before.symbol(), after.symbol());
                     assert_eq!(before.bg, after.bg);
-                    if x < 5 && after.fg == number_color {
+                    if (1..6).contains(&x) && after.fg == number_color {
                         numbers += 1;
                     } else {
                         assert_eq!(before.fg, after.fg);
@@ -1040,7 +1134,7 @@ mod tests {
         terminal.draw(|f| a.draw(f, "test")).unwrap();
         let buffer = terminal.backend().buffer();
         for (i, row) in a.diffs[0].rows.iter().enumerate() {
-            let bg = buffer[(0, (i + a.nav[0].top_padding) as u16 + 2)].bg;
+            let bg = buffer[(1, (i + a.nav[0].top_padding) as u16 + 2)].bg;
             assert_eq!(bg == a.theme.cursor_bg, row.kind != Kind::Context);
         }
     }

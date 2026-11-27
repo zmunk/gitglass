@@ -25,15 +25,17 @@ pub use crate::repo::Repo;
 /// Run the diff TUI on an already-initialised terminal.
 ///
 /// The caller must already have opened a [`Repo`] and obtained its initial
-/// [`repo::Snapshot`] via [`Repo::cached_snapshot`].
+/// [`repo::Snapshot`] via [`Repo::cached_snapshot`]. When `staged_if_clean`
+/// is enabled, start on Staged if the file has only staged content changes.
 pub fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
     repo: Repo,
     snapshot: repo::Snapshot,
     file_name: &str,
     theme: theme::Theme,
+    staged_if_clean: bool,
 ) -> Result<()> {
-    let mut app = App::new(snapshot);
+    let mut app = App::with_staged_if_clean(snapshot, staged_if_clean);
     app.theme = theme;
     let mut refresh_at = Instant::now();
 

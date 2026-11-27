@@ -169,6 +169,10 @@ available:
 | **Staged** | HEAD ↔ index | Unstage |
 | **Preview** | Index content | Read-only |
 
+Use `gitglass diff --staged-if-clean <file>` to start on Staged when that file
+has at least one staged content change and no unstaged content changes.
+Otherwise, `diff` starts on Working.
+
 Navigate changes with `j`/`k`, toggle line/hunk mode with `Tab`, and use
 `v` for anchored multi-line selection. While selecting, `o` swaps the cursor
 and anchor so you can adjust the other end without changing the selected range.

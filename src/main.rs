@@ -8,7 +8,7 @@ Usage: gitglass [command] [args]
 
 Commands:
   status [--inline | --fullscreen] Show Git status
-  diff <file>       Interactively stage/unstage content changes in a file
+  diff [--staged-if-clean] <file> Interactively stage/unstage content changes in a file
   log [--inline | --fullscreen]    Interactive Git log viewer with branch filtering
   branch [--inline | --fullscreen] List and switch branches with configurable keybindings
   help              Show this help message
@@ -34,6 +34,18 @@ fn inline_mode(command: DefaultCommand, args: &[OsString]) -> Result<bool> {
         Some(inline) => Ok(inline),
         None => gitglass_core::config::load_inline_default(command)
             .context("Cannot load gitglass configuration"),
+    }
+}
+
+fn diff_args(args: &[OsString]) -> Result<(&OsString, bool)> {
+    const FLAG: &str = "--staged-if-clean";
+    match args {
+        [file] if file != FLAG => Ok((file, false)),
+        [first, second] if first == FLAG && second != FLAG => Ok((second, true)),
+        [first, second] if second == FLAG && first != FLAG => Ok((first, true)),
+        _ => bail!(
+            "gitglass diff requires exactly one file argument and accepts --staged-if-clean (got {args:?})"
+        ),
     }
 }
 
@@ -110,9 +122,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("diff") => {
-            if args.len() != 1 {
-                bail!("gitglass diff requires exactly one file argument (got {args:?})");
-            }
+            let (file, staged_if_clean) = diff_args(&args)?;
 
             let config = gitglass_core::config::load_diff_config()
                 .context("Cannot load gitglass configuration")?;
@@ -121,7 +131,7 @@ fn run() -> Result<()> {
                 line_number_color: config.line_number_color,
                 ..Default::default()
             };
-            let file_path = PathBuf::from(&args[0]);
+            let file_path = PathBuf::from(file);
             let cwd = env::current_dir()
                 .context("Cannot determine current working directory")?
                 .canonicalize()
@@ -131,7 +141,7 @@ fn run() -> Result<()> {
             let repo = gitglass_diff::Repo::open(&cwd, &file_path)
                 .context("Cannot open repository context")?;
             let snapshot = repo.cached_snapshot();
-            let file_name = args[0].to_string_lossy().into_owned();
+            let file_name = file.to_string_lossy();
 
             // We don't need signal handlers for the diff subcommand (no external
             // commands are launched), but we install them anyway for consistency.
@@ -139,8 +149,15 @@ fn run() -> Result<()> {
 
             let (mut terminal, _guard) = init_terminal().context("Cannot initialise terminal")?;
 
-            gitglass_diff::run(&mut terminal, repo, snapshot, &file_name, theme)
-                .context("Diff TUI exited with an error")?;
+            gitglass_diff::run(
+                &mut terminal,
+                repo,
+                snapshot,
+                &file_name,
+                theme,
+                staged_if_clean,
+            )
+            .context("Diff TUI exited with an error")?;
 
             Ok(())
         }
@@ -168,6 +185,22 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_accepts_the_startup_flag_on_either_side_of_the_file() {
+        for (args, expected) in [
+            (vec!["file"], false),
+            (vec!["--staged-if-clean", "file"], true),
+            (vec!["file", "--staged-if-clean"], true),
+        ] {
+            let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+            let (file, enabled) = diff_args(&args).unwrap();
+            assert_eq!(file, "file");
+            assert_eq!(enabled, expected);
+        }
+        assert!(diff_args(&["--staged-if-clean".into()]).is_err());
+        assert!(diff_args(&["--staged-if-clean".into(), "--staged-if-clean".into()]).is_err());
+    }
 
     #[test]
     fn presentation_flags_override_config_and_conflicts_are_rejected() {
