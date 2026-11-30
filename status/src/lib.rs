@@ -250,6 +250,7 @@ fn run_mode(
     help.background = config::load_status_hint_background()?;
     let mut after_command = false;
     let mut previous_size = None;
+    let mut pane_resized = false;
     let max_height = if inline {
         gitglass_core::config::load_inline_max_height(
             gitglass_core::config::DefaultCommand::Status,
@@ -263,13 +264,20 @@ fn run_mode(
             let size = crossterm::terminal::size()?;
             let rows = max_height.map_or(size.1, |cap| cap.min(size.1));
             let height = content_height(&status.text, &help, message.is_some(), rows);
-            if after_command
-                || previous_size != Some(size)
-                || terminal.get_frame().area().height != height
-            {
-                gitglass_core::resize_inline_terminal(terminal, height, after_command)?;
+            let resized = pane_resized || previous_size.is_some_and(|old| old != size);
+            let area = terminal.get_frame().area();
+            if after_command || resized || previous_size.is_none() || area.height != height {
+                let top = if after_command {
+                    None
+                } else if resized {
+                    Some(terminal.get_cursor_position()?.y)
+                } else {
+                    Some(area.y)
+                };
+                gitglass_core::rebuild_inline_terminal(terminal, height, top)?;
                 after_command = false;
                 previous_size = Some(size);
+                pane_resized = false;
             }
         }
         let mut list_height = 0;
@@ -283,9 +291,16 @@ fn run_mode(
                 &mut help,
             );
         })?;
+        if inline {
+            // Let the terminal track the panel's top row through reflow.
+            let area = terminal.get_frame().area();
+            terminal.set_cursor_position((area.x, area.y))?;
+        }
 
         if event::poll(next_refresh.saturating_duration_since(Instant::now()))? {
-            if let Event::Key(key) = event::read()? {
+            let event = event::read()?;
+            pane_resized = inline && matches!(event, Event::Resize(..));
+            if let Event::Key(key) = event {
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                     let normalized = config::normalize_key(key.code, key.modifiers);
                     if key.kind == KeyEventKind::Press {
