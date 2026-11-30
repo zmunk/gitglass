@@ -18,7 +18,7 @@ use gitglass_core::{
     config::{self, Binding},
 };
 use ratatui::{
-    backend::CrosstermBackend,
+    backend::{Backend, CrosstermBackend},
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -174,6 +174,7 @@ struct App {
     repository_name: Option<String>,
     inline: bool,
     inline_full_height: bool,
+    search_cursor_row: Option<u16>,
     search: Search,
 }
 
@@ -192,6 +193,7 @@ impl App {
             repository_name: None,
             inline: false,
             inline_full_height: false,
+            search_cursor_row: None,
             search: Search::default(),
         }
     }
@@ -741,7 +743,9 @@ impl App {
                 ),
             footer,
         );
+        self.search_cursor_row = None;
         if editing_search && footer.width > 0 && footer.height > 0 {
+            self.search_cursor_row = Some(footer.y - frame.area().y);
             let x = cursor_column
                 .saturating_sub(usize::from(scroll))
                 .min(usize::from(footer.width - 1)) as u16;
@@ -762,6 +766,17 @@ impl App {
         }
     }
 
+    fn draw_frame(&mut self, terminal: &mut Terminal<impl Backend>) -> io::Result<()> {
+        terminal.draw(|frame| self.draw(frame))?;
+        if self.inline && self.search_cursor_row.is_none() {
+            // Leave the hidden cursor at the panel's top so the terminal can
+            // track that row when it reflows the main screen on resize.
+            let area = terminal.get_frame().area();
+            terminal.set_cursor_position((area.x, area.y))?;
+        }
+        Ok(())
+    }
+
     fn run(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
@@ -771,6 +786,7 @@ impl App {
         let cwd = std::env::current_dir()?;
         let mut next_refresh = Instant::now() + REFRESH_INTERVAL;
         let mut previous_size = None;
+        let mut pane_resized = false;
         let mut after_command = false;
         let max_height = if self.inline {
             config::load_inline_max_height(config::DefaultCommand::Log)?
@@ -783,18 +799,28 @@ impl App {
                 let rows = max_height.map_or(size.1, |cap| cap.min(size.1));
                 let height = self.content_height(rows);
                 self.inline_full_height = height == size.1;
-                if after_command
-                    || previous_size != Some(size)
-                    || terminal.get_frame().area().height != height
-                {
-                    gitglass_core::resize_inline_terminal(terminal, height, after_command)?;
+                let resized = pane_resized || previous_size.is_some_and(|old| old != size);
+                let area = terminal.get_frame().area();
+                if after_command || resized || previous_size.is_none() || area.height != height {
+                    let top = if after_command {
+                        None
+                    } else if resized {
+                        let cursor = terminal.get_cursor_position()?;
+                        Some(cursor.y.saturating_sub(self.search_cursor_row.unwrap_or(0)))
+                    } else {
+                        Some(area.y)
+                    };
+                    gitglass_core::rebuild_inline_terminal(terminal, height, top)?;
                     previous_size = Some(size);
+                    pane_resized = false;
                     after_command = false;
                 }
             }
-            terminal.draw(|frame| self.draw(frame))?;
+            self.draw_frame(terminal)?;
             if event::poll(next_refresh.saturating_duration_since(Instant::now()))? {
-                if let Event::Key(key) = event::read()? {
+                let event = event::read()?;
+                pane_resized = self.inline && matches!(event, Event::Resize(..));
+                if let Event::Key(key) = event {
                     let mut handled = false;
                     if key.kind != KeyEventKind::Release
                         && self.branches.is_none()
@@ -1134,6 +1160,36 @@ mod tests {
         app.lines.clear();
         assert_eq!(app.content_height(30), 2);
         assert_eq!(app.content_height(1), 1);
+    }
+
+    #[test]
+    fn inline_cursor_anchors_the_panel_without_hiding_the_search_cursor() {
+        use ratatui::{backend::TestBackend, layout::Rect, TerminalOptions, Viewport};
+
+        let mut app = app(5, 4);
+        app.inline = true;
+        let area = Rect::new(0, 2, 40, 4);
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(40, 10),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+
+        app.draw_frame(&mut terminal).unwrap();
+        assert_eq!(terminal.get_cursor_position().unwrap().y, area.y);
+        assert_eq!(app.search_cursor_row, None);
+
+        search(&mut app, "test");
+        app.draw_frame(&mut terminal).unwrap();
+        assert_eq!(terminal.get_cursor_position().unwrap().y, area.bottom() - 1);
+        assert_eq!(app.search_cursor_row, Some(3));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.draw_frame(&mut terminal).unwrap();
+        assert_eq!(terminal.get_cursor_position().unwrap().y, area.y);
+        assert_eq!(app.search_cursor_row, None);
     }
 
     #[test]

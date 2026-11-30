@@ -76,10 +76,23 @@ pub fn resize_inline_terminal(
     height: u16,
     after_command: bool,
 ) -> io::Result<()> {
-    if !after_command {
-        let area = terminal.get_frame().area();
-        terminal.clear()?;
-        execute!(terminal.backend_mut(), crossterm::cursor::MoveTo(0, area.y))?;
+    let top = (!after_command).then(|| terminal.get_frame().area().y);
+    rebuild_inline_terminal(terminal, height, top)
+}
+
+/// Rebuild an inline panel, clearing from its current top if one is supplied.
+/// With no top, start at the cursor without clearing external command output.
+pub fn rebuild_inline_terminal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
+    height: u16,
+    top: Option<u16>,
+) -> io::Result<()> {
+    if let Some(top) = top {
+        execute!(
+            terminal.backend_mut(),
+            crossterm::cursor::MoveTo(0, top),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+        )?;
     }
     *terminal = Terminal::with_options(
         CrosstermBackend::new(io::stderr()),
