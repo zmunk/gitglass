@@ -229,6 +229,7 @@ pub const LOG_BUILTINS: &[(&str, &str)] = &[
     ("ctrl-d", "half page down"),
     ("ctrl-u", "half page up"),
     ("b", "toggle branches"),
+    ("i", "toggle commit info"),
     ("/", "search"),
     ("n", "next search result"),
     ("N", "previous search result"),
@@ -612,7 +613,7 @@ success_message = "Commit hash copied"
     #[test]
     fn log_bindings_reject_conflicts_and_invalid_commands() {
         for key in [
-            "q", "b", "j", "up", "esc", "ctrl-c", "/", "n", "N", "shift-n",
+            "q", "b", "i", "j", "up", "esc", "ctrl-c", "/", "n", "N", "shift-n",
         ] {
             let contents = format!("[[log.keybindings]]\nkey = {key:?}\ncommand = 'true'");
             assert!(parse_log_config(&contents).is_err());

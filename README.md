@@ -118,10 +118,11 @@ description = "Copy commit hash"
 success_message = "Commit hash copied"
 ```
 
-The `copy` command must be available to `sh -c`. See [log documentation](log/README.md)
-for selection behavior and command options. Use `gitglass log --inline` for a
-content-sized main-screen panel with no top padding. It resizes with log entries
-and the branch pane, up to full terminal height, and clears hints on quit. The
+The `copy` command must be available to `sh -c`. Press `i` in the log to toggle
+commit details. See [log documentation](log/README.md) for selection behavior
+and command options. Use `gitglass log --inline` for a content-sized main-screen
+panel with no top padding. It resizes with log entries and the open side pane,
+up to full terminal height, and clears hints on quit. The
 repository footer appears only when the panel reaches the terminal's full height.
 
 ### `gitglass branch`

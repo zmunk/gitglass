@@ -19,10 +19,10 @@ use gitglass_core::{
 };
 use ratatui::{
     backend::{Backend, CrosstermBackend},
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    text::{Line, Span, Text},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
 
@@ -161,12 +161,89 @@ struct Search {
     message: Option<&'static str>,
 }
 
+struct InfoPane {
+    hash: Option<String>,
+    text: String,
+    scroll: u16,
+    max_scroll: u16,
+}
+
+impl InfoPane {
+    fn new() -> Self {
+        Self {
+            hash: None,
+            text: "No commit selected.".into(),
+            scroll: 0,
+            max_scroll: 0,
+        }
+    }
+
+    fn paragraph(&self) -> Paragraph<'_> {
+        let mut text = Text::from(self.text.as_str());
+        if self.text.starts_with("commit ") {
+            if let Some(header) = text.lines.first_mut() {
+                header.style = Style::default().fg(Color::Yellow);
+            }
+            for line in text.lines.iter_mut().skip(1) {
+                let content = line.to_string();
+                let Some((status, _)) = content.split_once("  ") else {
+                    continue;
+                };
+                if let Some(color) = file_status_color(status) {
+                    let status_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+                    *line = Line::from(vec![
+                        Span::styled(status.to_owned(), status_style),
+                        Span::styled(
+                            content[status.len()..].to_owned(),
+                            Style::default().fg(color),
+                        ),
+                    ]);
+                }
+            }
+        }
+        Paragraph::new(text).wrap(Wrap { trim: false })
+    }
+
+    fn layout(area: Rect) -> [Rect; 2] {
+        Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(area)
+    }
+
+    fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        let block = Block::bordered().title("Commit info");
+        let inner = block.inner(area);
+        self.max_scroll = self
+            .paragraph()
+            .line_count(inner.width)
+            .saturating_sub(usize::from(inner.height))
+            .min(usize::from(u16::MAX)) as u16;
+        self.scroll = self.scroll.min(self.max_scroll);
+        frame.render_widget(self.paragraph().scroll((self.scroll, 0)).block(block), area);
+    }
+}
+
+fn file_status_color(status: &str) -> Option<Color> {
+    let mut chars = status.chars();
+    let kind = chars.next()?;
+    if !chars.all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    match kind {
+        'A' => Some(Color::Green),
+        'D' => Some(Color::Red),
+        'M' => Some(Color::Blue),
+        'R' | 'C' => Some(Color::Cyan),
+        'T' | 'U' | 'X' | 'B' => Some(Color::Magenta),
+        _ => None,
+    }
+}
+
 struct App {
     lines: Vec<Line<'static>>,
     selected: usize,
     offset: usize,
     page_height: usize,
     branches: Option<BranchPane>,
+    info: Option<InfoPane>,
     included_branches: BTreeSet<String>,
     log_error: Option<String>,
     action_message: Option<String>,
@@ -186,10 +263,12 @@ impl App {
             offset: 0,
             page_height: 0,
             branches: None,
+            info: None,
             included_branches: BTreeSet::new(),
             log_error: None,
             action_message: None,
-            log_hints: "j/k: move  Ctrl-d/u: half page  /: search  b: branches  q: quit".into(),
+            log_hints: "j/k: move  i: info  Ctrl-d/u: half page  /: search  b: branches  q: quit"
+                .into(),
             repository_name: None,
             inline: false,
             inline_full_height: false,
@@ -249,15 +328,21 @@ impl App {
             .min(self.lines.len().saturating_sub(self.page_height));
     }
 
-    fn content_height(&self, rows: u16) -> u16 {
-        let branches = self
-            .branches
-            .as_ref()
-            .map_or(0, |pane| pane.visible.len().max(1).saturating_add(2));
+    fn content_height(&self, cols: u16, rows: u16) -> u16 {
+        let side = if let Some(pane) = &self.branches {
+            pane.visible.len().max(1).saturating_add(2)
+        } else if let Some(info) = &self.info {
+            let [_, area] = InfoPane::layout(Rect::new(0, 0, cols, rows));
+            info.paragraph()
+                .line_count(area.width.saturating_sub(2))
+                .saturating_add(2)
+        } else {
+            0
+        };
         self.lines
             .len()
             .max(1)
-            .max(branches)
+            .max(side)
             .saturating_add(1)
             .min(usize::from(rows.max(1))) as u16
     }
@@ -481,6 +566,22 @@ impl App {
         result
     }
 
+    fn sync_info(&mut self, load: impl FnOnce(&str) -> io::Result<String>) {
+        let Some(info) = self.info.as_mut().filter(|_| self.branches.is_none()) else {
+            return;
+        };
+        let hash = self.lines.get(self.selected).and_then(commit_hash);
+        if info.hash == hash {
+            return;
+        }
+        info.text = match &hash {
+            Some(hash) => load(hash).unwrap_or_else(|error| error.to_string()),
+            None => "No commit selected.".into(),
+        };
+        info.hash = hash;
+        info.scroll = 0;
+    }
+
     // Returns true when the user requests exit.
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
@@ -538,6 +639,23 @@ impl App {
             | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return true,
             (KeyCode::Char('b'), KeyModifiers::NONE) => {
                 self.branches = Some(BranchPane::new(load_branches()));
+            }
+            (KeyCode::Char('i'), KeyModifiers::NONE) => {
+                self.info = if self.info.is_some() {
+                    None
+                } else {
+                    Some(InfoPane::new())
+                };
+            }
+            (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE) => {
+                if let Some(info) = &mut self.info {
+                    let step = self.page_height.saturating_sub(2).max(1) as u16;
+                    info.scroll = if key.code == KeyCode::PageUp {
+                        info.scroll.saturating_sub(step)
+                    } else {
+                        info.scroll.saturating_add(step).min(info.max_scroll)
+                    };
+                }
             }
             (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => self.move_down(1),
             (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => self.move_up(1),
@@ -609,6 +727,10 @@ impl App {
                 Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
                     .areas(body);
             (log, Some(branches))
+        } else if let Some(info) = &mut self.info {
+            let [log, area] = InfoPane::layout(body);
+            info.draw(frame, area);
+            (log, None)
         } else {
             (body, None)
         };
@@ -676,8 +798,14 @@ impl App {
             }
         }
 
+        let info_hints = if self.info.is_some() {
+            "PgUp/PgDn: scroll info  "
+        } else {
+            ""
+        };
+        let log_hints = format!("{info_hints}{}", self.log_hints);
         let search_hints = format!(
-            "/{}  {}{}",
+            "/{}  {}{}{}",
             self.search.query,
             self.search
                 .message
@@ -693,7 +821,12 @@ impl App {
                 "  No search results"
             } else {
                 ""
-            }
+            },
+            match (self.search.mode, self.info.is_some()) {
+                (SearchMode::Results, true) => "  i: hide info  PgUp/PgDn: scroll info",
+                (SearchMode::Results, false) => "  i: info",
+                _ => "",
+            },
         );
         let hints = if self
             .branches
@@ -706,7 +839,7 @@ impl App {
         } else if self.search.mode != SearchMode::Normal {
             search_hints.as_str()
         } else {
-            self.log_hints.as_str()
+            log_hints.as_str()
         };
         let editing_search = self.branches.is_none() && self.search.mode == SearchMode::Input;
         let cursor_column = 1 + Line::raw(&self.search.query[..self.search.cursor]).width();
@@ -794,10 +927,11 @@ impl App {
             None
         };
         loop {
+            self.sync_info(load_commit_info);
             if self.inline {
                 let size = crossterm::terminal::size()?;
                 let rows = max_height.map_or(size.1, |cap| cap.min(size.1));
-                let height = self.content_height(rows);
+                let height = self.content_height(size.0, rows);
                 self.inline_full_height = height == size.1;
                 let resized = pane_resized || previous_size.is_some_and(|old| old != size);
                 let area = terminal.get_frame().area();
@@ -898,6 +1032,37 @@ fn resolve_commit_hash(hash: &str) -> io::Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn load_commit_info(hash: &str) -> io::Result<String> {
+    let output = Command::new("git")
+        .args([
+            "--no-pager",
+            "show",
+            "--name-status",
+            "--diff-merges=first-parent",
+            "--no-notes",
+            "--no-show-signature",
+            "--color=never",
+            "--format=medium",
+            "--no-abbrev-commit",
+            "--no-decorate",
+            "--date=default",
+            "--end-of-options",
+            &format!("{hash}^{{commit}}"),
+            "--",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git show failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    // Ratatui does not expand tabs, so align name-status columns with spaces.
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .replace('\t', "  "))
 }
 
 fn branch_ref(entry: &str) -> &str {
@@ -1147,19 +1312,123 @@ mod tests {
     fn inline_height_tracks_log_branch_pane_and_terminal_size() {
         let mut app = App::new(vec![Line::raw("first"), Line::raw("second")]);
         app.inline = true;
-        assert_eq!(app.content_height(30), 3);
+        assert_eq!(app.content_height(80, 30), 3);
         app.branches = Some(BranchPane::new(Ok(vec!["* main".into(), "  topic".into()])));
-        assert_eq!(app.content_height(30), 5);
+        assert_eq!(app.content_height(80, 30), 5);
         app.branches.as_mut().unwrap().filter = "main".into();
         app.branches.as_mut().unwrap().update_filter();
-        assert_eq!(app.content_height(30), 4);
+        assert_eq!(app.content_height(80, 30), 4);
         app.branches = None;
-        assert_eq!(app.content_height(30), 3);
+        assert_eq!(app.content_height(80, 30), 3);
         app.lines = vec![Line::raw("row"); 100];
-        assert_eq!(app.content_height(30), 30);
+        assert_eq!(app.content_height(80, 30), 30);
         app.lines.clear();
-        assert_eq!(app.content_height(30), 2);
-        assert_eq!(app.content_height(1), 1);
+        assert_eq!(app.content_height(80, 30), 2);
+        assert_eq!(app.content_height(80, 1), 1);
+    }
+
+    #[test]
+    fn info_toggles_and_follows_the_selected_commit() {
+        let mut app = App::new(vec![
+            "* abcd first".into(),
+            "|/".into(),
+            "* ef12 next".into(),
+        ]);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let load = |hash: &str| Ok(format!("Details for {hash}"));
+
+        app.sync_info(|_| panic!("closed pane should not load details"));
+        app.handle_key(key(KeyCode::Char('i')));
+        app.sync_info(load);
+        assert_eq!(app.info.as_ref().unwrap().text, "Details for abcd");
+        app.sync_info(|_| panic!("unchanged commit should not be reloaded"));
+
+        app.handle_key(key(KeyCode::Down));
+        app.sync_info(|_| panic!("graph connector has no commit"));
+        assert_eq!(app.info.as_ref().unwrap().text, "No commit selected.");
+
+        app.handle_key(key(KeyCode::Down));
+        app.sync_info(load);
+        assert_eq!(app.info.as_ref().unwrap().text, "Details for ef12");
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(app.info.is_none());
+    }
+
+    #[test]
+    fn info_renders_only_the_commit_header_in_yellow() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(vec!["* 3591ec7 subject".into()]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let details = concat!(
+            "commit 3591ec7f85889d74d1078e0dfc5ca71ba9411fcc\n",
+            "Author: zmunk <16511866+zmunk@users.noreply.github.com>\n",
+            "Date:   Mon Nov 30 14:43:21 2026 +0300\n",
+            "\n",
+            "    Keep inline status panel anchored across terminal resizes",
+        );
+        app.sync_info(|_| Ok(details.into()));
+        let mut terminal = Terminal::new(TestBackend::new(140, 8)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for (row, expected) in details.lines().enumerate() {
+            let y = row as u16 + 1;
+            let line: String = (71..139).map(|x| buffer[(x, y)].symbol()).collect();
+            assert_eq!(line.trim_end(), expected);
+            for x in 71..71 + expected.len() as u16 {
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    if row == 0 {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn info_colors_changed_files_by_status() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(vec!["* abcd subject".into()]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let details =
+            "commit abcd\nAuthor: a  b\n\nA  new.rs\nM  lib.rs\nD  old.rs\nR100  a.rs  b.rs";
+        app.sync_info(|_| Ok(details.into()));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(41, 2)].fg, Color::Reset);
+        for (y, color) in [
+            (4, Color::Green),
+            (5, Color::Blue),
+            (6, Color::Red),
+            (7, Color::Cyan),
+        ] {
+            assert_eq!(buffer[(41, y)].fg, color);
+            assert!(buffer[(41, y)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(48, y)].fg, color);
+            assert!(!buffer[(48, y)].modifier.contains(Modifier::BOLD));
+        }
+    }
+
+    #[test]
+    fn info_renders_and_scrolls_without_moving_log_selection() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(vec!["* abcd first".into()]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        app.sync_info(|_| Ok("Author\nDate\nSubject\nBody".into()));
+        assert_eq!(app.content_height(80, 30), 7);
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(41, 1)].symbol(), "A");
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(41, 1)].symbol(), "S");
+        assert_eq!(app.selected, 0);
     }
 
     #[test]
@@ -1200,7 +1469,7 @@ mod tests {
         app.inline = true;
         app.repository_name = Some("~/project".into());
         for cap in [4, 6, 4] {
-            let height = app.content_height(cap);
+            let height = app.content_height(100, cap);
             app.inline_full_height = height == 6;
             let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
             terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -1220,7 +1489,7 @@ mod tests {
 
         let mut app = App::new(vec![Line::raw("first"), Line::raw("second")]);
         app.inline = true;
-        let mut terminal = Terminal::new(TestBackend::new(80, app.content_height(30))).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, app.content_height(80, 30))).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         for (row, expected) in [(0, "first"), (1, "second"), (2, "j/k: move")] {

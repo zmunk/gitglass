@@ -19,7 +19,7 @@ the `gitglass log` subcommand.
 
 Use `gitglass log --inline` (or `gg log --inline` if `gg` is your alias) for a
 content-sized panel in the main screen buffer. Its height follows the log and
-open branch pane, capped at the terminal height. It omits top padding, preserves
+open side pane, capped at the terminal height. It omits top padding, preserves
 scrollback, and clears the hint line on quit. The repository footer is shown only
 when the panel reaches the terminal's full height, not when a smaller height cap
 is reached.
@@ -39,6 +39,8 @@ in rows. `gitglass log --fullscreen` overrides the configured mode.
 - `Ctrl-u` in search input: clear the query
 - `n` / `N` in search results: select the next / previous occurrence, without wrapping
 - `Esc` in either search mode: clear search highlights and return to normal mode, keeping the cursor position
+- `i`: toggle the right-hand commit info pane (yellow full-hash header, author, date, message, and changed files colored by status)
+- `Page Up` / `Page Down`: scroll commit info without moving the log selection, unless configured as custom bindings
 - `b`: toggle the right-hand branch list (local and remote branches); focus it when opening
 - `Space` in the branch list: toggle inclusion in the log (`[x]` means included)
 - `a` in the branch list: select all branches (including hidden matches), or clear all if all are selected
@@ -63,6 +65,8 @@ The viewport follows the selection and adapts to terminal resizing. Entries
 start at the top with no blank padding. Selections keep one row of context above
 and below, except at the first/last entry. Single-row panes cannot show context;
 two-row panes prioritize preceding context.
+The info pane follows the selected commit. It shows no details on graph-only
+lines and is temporarily hidden while the branch list is open.
 The branch list is sorted by committer date, newest first. It uses the same
 navigation keys and displays the current branch in green with a `*` marker;
 the cursor remains bold. Closing it preserves your log position; opening it
